@@ -51,10 +51,27 @@ model:
         enabled: true
         clip_model_id: openai/clip-vit-large-patch14
         alpha_m2: 0.5
+        batch_size: 512
+        # G-CTCK + Priority #3a: Scale-Invariant Continuous-Time Causal Kernel (3 relation families)
+        use_continuous_time: true
+        use_simul_where: true
+        boundary_guard: true
         sigma: 6.0
+        sigma_u: 0.1875
+        sigma_0: 0.10
         lam_ord: 0.35
         tau_anc: 0.05
-        batch_size: 512
+        # Priority #1: Grounded PMI-Debiased CLIP-L Uncertainty-Gated QA (Train-only PMI mean)
+        p1_grounded_qa: true
+        p1_weight: 1.0
+        p1_q_temp: 0.5
+        pmi_mean_path: null
+        # Priority #2a: Evidence-Concentration Adaptive Beta
+        # null => unsupervised BatchNorm-style calibration on Val, transferred read-only to Test
+        p2a_adaptive_beta: 0.5
+        p2a_med_c_ev: null
+        p2a_std_c_ev: null
+        p2a_max_beta: 2.5
     language_pooling_mode: masked
     require_question_only: true
     require_token_question: true
@@ -132,8 +149,9 @@ stat:
   eval_test_each_epoch: true
   save_epoch_weights: false
 misc:
-  running_name: qbound_3_8_M2_DTC_seed2024
-  info: 'Q-Bound M2-DTC: Dual-Space CLIP-L + M2 evidence with Decaying Causal Temporal
-    Kernel (sigma=6.0, lam_ord=0.35, alpha_m2=0.50) over locked C4+MBR seconds.'
+  running_name: qbound_3_8_M2_DTC_GCTCK_seed2024
+  info: 'Q-Bound M2-DTC v2 + G-CTCK: Dual-Space CLIP-L + M2 + P1 Grounded PMI QA +
+    G-CTCK (3-relation continuous-time kernel, BoundaryGuard) + P2a unsupervised
+    Val-calibrated AdaptiveBeta over locked C4+MBR seconds.'
   cuda: '0'
   seed: 2024

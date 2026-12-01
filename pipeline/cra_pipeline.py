@@ -2868,8 +2868,9 @@ class CRAPipeline(BasePipeline):
                                       " | ".join(f"{m}={float(values[m]):.4f}" for m in names))
                 dtc_values = score.get(f"{split}_v38_m2_mbr_dtc_seconds")
                 if isinstance(dtc_values, dict) and int(dtc_values.get("n_scored", -1)) == expected:
+                    cov_str = f" | GQA-cov={float(dtc_values['GQA-cov']):.4f}" if "GQA-cov" in dtc_values else ""
                     self.monitor.log_info(f"\n{split.upper()} {expected}/{expected} [DTC] | " +
-                                          " | ".join(f"{m}={float(dtc_values[m]):.4f}" for m in names))
+                                          " | ".join(f"{m}={float(dtc_values[m]):.4f}" for m in names) + cov_str)
             self.monitor.log_info("\n")
             return
 
@@ -3269,9 +3270,22 @@ class CRAPipeline(BasePipeline):
             "clip_model_id": "openai/clip-vit-large-patch14",
             "alpha_m2": 0.50,
             "sigma": 6.0,
+            "sigma_u": 6.0 / 32.0,
+            "sigma_0": 0.10,
             "lam_ord": 0.35,
             "tau_anc": 0.05,
             "batch_size": 512,
+            "use_continuous_time": True,
+            "use_simul_where": True,
+            "boundary_guard": True,
+            "p1_grounded_qa": True,
+            "p1_weight": 1.0,
+            "p1_q_temp": 0.5,
+            "pmi_mean_path": None,
+            "p2a_adaptive_beta": 0.50,
+            "p2a_med_c_ev": None,
+            "p2a_std_c_ev": None,
+            "p2a_max_beta": 2.5,
         }
         unknown = set(options) - (set(bool_defaults) | {"dtc"})
         if unknown:
@@ -3289,14 +3303,27 @@ class CRAPipeline(BasePipeline):
         if unknown_dtc:
             raise ValueError(f"Unknown model.qbound.m2_mbr.dtc options: {sorted(unknown_dtc)}")
         dtc_cfg = {**dtc_defaults, **dtc_raw}
-        if type(dtc_cfg["enabled"]) is not bool:
-            raise TypeError("model.qbound.m2_mbr.dtc.enabled must be a boolean.")
+        for bkey in ("enabled", "use_continuous_time", "use_simul_where", "boundary_guard", "p1_grounded_qa"):
+            if type(dtc_cfg[bkey]) is not bool:
+                raise TypeError(f"model.qbound.m2_mbr.dtc.{bkey} must be a boolean.")
         dtc_cfg["clip_model_id"] = str(dtc_cfg["clip_model_id"])
-        for fkey in ("alpha_m2", "sigma", "lam_ord", "tau_anc"):
+        for fkey in (
+            "alpha_m2", "sigma", "sigma_u", "sigma_0", "lam_ord", "tau_anc",
+            "p1_weight", "p1_q_temp", "p2a_adaptive_beta", "p2a_max_beta",
+        ):
             dtc_cfg[fkey] = float(dtc_cfg[fkey])
+        for opt_fkey in ("p2a_med_c_ev", "p2a_std_c_ev"):
+            if dtc_cfg[opt_fkey] is not None:
+                dtc_cfg[opt_fkey] = float(dtc_cfg[opt_fkey])
+        if (dtc_cfg["p2a_med_c_ev"] is None) != (dtc_cfg["p2a_std_c_ev"] is None):
+            raise ValueError("p2a_med_c_ev and p2a_std_c_ev must both be set or both be null.")
         dtc_cfg["batch_size"] = int(dtc_cfg["batch_size"])
+        if dtc_cfg["pmi_mean_path"] is not None:
+            dtc_cfg["pmi_mean_path"] = str(dtc_cfg["pmi_mean_path"])
         cfg["dtc"] = dtc_cfg
         self._m2_dtc_encoder = None
+        self._m2_dtc_v_glob_mean = None
+        self._m2_dtc_c_ev_calib = None
         if not cfg["enabled"]:
             return cfg, None
         if not self.v38_m1_enabled or str(self.cfgs["dataset"]["name"]).lower() != "nextgqa":
@@ -3361,7 +3388,22 @@ class CRAPipeline(BasePipeline):
                 "not by using a synthetic 32-point linspace."
             )
 
-    def _m2_mbr_collect_batch(self, state, model_outputs, qids, prediction, video_frames=None):
+    def _get_m2_dtc_v_glob_mean(self):
+        """Return Train-only [768] global CLIP-L video mean for P1 PMI debiasing."""
+        if self._m2_dtc_v_glob_mean is not None:
+            return self._m2_dtc_v_glob_mean
+        pmi_path = self._m2_mbr_config["dtc"].get("pmi_mean_path")
+        if pmi_path:
+            vec = np.load(pmi_path).astype(np.float64).reshape(-1)
+            if vec.shape != (768,) or not np.isfinite(vec).all():
+                raise ValueError(f"Invalid pmi_mean_path {pmi_path}: expected finite [768].")
+            self._m2_dtc_v_glob_mean = vec
+            return vec
+        from modules.qbound.dtc import compute_train_video_global_mean
+        self._m2_dtc_v_glob_mean = compute_train_video_global_mean(self.train_dataloader.dataset)
+        return self._m2_dtc_v_glob_mean
+
+    def _m2_mbr_collect_batch(self, state, model_outputs, qids, prediction, video_frames=None, cra_logits=None):
         """Collect only inference inputs. QA labels and timestamps do not enter here."""
         mbr = self._m2_mbr
         cfg = self._m2_mbr_config
@@ -3444,9 +3486,16 @@ class CRAPipeline(BasePipeline):
                     if vf_i.shape != (mbr.T, 768):
                         raise ValueError(f"M2 DTC expects [32,768] CLIP-L frames at {kid}, got {vf_i.shape}.")
                     vmap[vid_key] = vf_i
+                if cfg["dtc"]["p1_grounded_qa"]:
+                    if cra_logits is None:
+                        raise ValueError("M2 DTC Priority #1 requires cra_logits [B,5] during evaluation.")
+                    lg_i = cra_logits[i].detach().float().cpu().numpy()
+                    if lg_i.shape != (5,) or not np.isfinite(lg_i).all():
+                        raise ValueError(f"M2 DTC expects finite [5] cra_logits at {kid}.")
+                    row["cra_logits"] = lg_i.astype(np.float64, copy=False)
             state["rows"][kid] = row
 
-    def _m2_mbr_decode(self, state, segments, questions):
+    def _m2_mbr_decode(self, state, segments, questions, split=None):
         """Decode without reading GT or QA labels. Group seconds utilities by video."""
         mbr = self._m2_mbr
         cfg = self._m2_mbr_config
@@ -3506,7 +3555,7 @@ class CRAPipeline(BasePipeline):
                 vmap = state.get("video_frames", {})
                 v_stack = np.stack([vmap[vid] for _, vid in accepted], axis=0)
                 ans_choices = [ans_map[kid] for kid, _ in accepted]
-                from modules.qbound.dtc import CLIPTextAlignmentEncoder, compute_dtc_window_inside
+                from modules.qbound.dtc import CLIPTextAlignmentEncoder, compute_dtc_v2_probabilities
                 dtc_cfg = cfg["dtc"]
                 if self._m2_dtc_encoder is None:
                     self._m2_dtc_encoder = CLIPTextAlignmentEncoder(
@@ -3514,33 +3563,86 @@ class CRAPipeline(BasePipeline):
                         device=self._model_device(),
                         batch_size=dtc_cfg["batch_size"],
                     )
-                u_dtc_6, _ = compute_dtc_window_inside(
+                ts_stack = np.stack([video_times[vid] for _, vid in accepted], axis=0)
+                cra_logits_stack = (
+                    np.stack([row["cra_logits"] for row in rows], axis=0)
+                    if dtc_cfg["p1_grounded_qa"] else None
+                )
+                v_glob_mean = self._get_m2_dtc_v_glob_mean() if dtc_cfg["p1_grounded_qa"] else None
+                med_c_ev = dtc_cfg["p2a_med_c_ev"]
+                std_c_ev = dtc_cfg["p2a_std_c_ev"]
+                if med_c_ev is None and dtc_cfg["p2a_adaptive_beta"] > 0.0:
+                    if split == "val" or split is None:
+                        med_c_ev, std_c_ev = None, None
+                    else:
+                        if self._m2_dtc_c_ev_calib is None:
+                            raise RuntimeError(
+                                f"M2 DTC AdaptiveBeta on '{split}' requires Val-calibrated "
+                                "(med_c_ev, std_c_ev). Run val evaluation first or set "
+                                "p2a_med_c_ev and p2a_std_c_ev explicitly in config."
+                            )
+                        med_c_ev, std_c_ev = self._m2_dtc_c_ev_calib
+                dtc_out = compute_dtc_v2_probabilities(
                     video_frames=v_stack,
                     m2_inside_6=inside_stack,
                     cra_answers=cra_ans_arr,
                     questions=accepted_qs,
                     answer_choices=ans_choices,
                     clip_encoder=self._m2_dtc_encoder,
+                    timestamps=ts_stack,
+                    cra_logits=cra_logits_stack,
+                    v_glob_mean=v_glob_mean,
                     alpha_m2=dtc_cfg["alpha_m2"],
                     sigma=dtc_cfg["sigma"],
+                    sigma_u=dtc_cfg["sigma_u"],
+                    sigma_0=dtc_cfg["sigma_0"],
                     lam_ord=dtc_cfg["lam_ord"],
                     tau_anc=dtc_cfg["tau_anc"],
+                    use_continuous_time=dtc_cfg["use_continuous_time"],
+                    use_simul_where=dtc_cfg["use_simul_where"],
+                    boundary_guard=dtc_cfg["boundary_guard"],
+                    p1_grounded_qa=dtc_cfg["p1_grounded_qa"],
+                    p1_weight=dtc_cfg["p1_weight"],
+                    p1_q_temp=dtc_cfg["p1_q_temp"],
+                    p2a_adaptive_beta=dtc_cfg["p2a_adaptive_beta"],
+                    p2a_med_c_ev=med_c_ev,
+                    p2a_std_c_ev=std_c_ev,
+                    p2a_max_beta=dtc_cfg["p2a_max_beta"],
                 )
-                p["dtc"] = mbr.locked_reference_probabilities(u_dtc_6, cra_ans_arr, accepted_qs)["c4"]
+                if dtc_cfg["p2a_med_c_ev"] is None and split == "val":
+                    self._m2_dtc_c_ev_calib = dtc_out["c_ev_calib"]
+                p["dtc"] = dtc_out["probabilities"]
+                dtc_answers = dtc_out["answers"]
+                dtc_c_ev = dtc_out["c_ev"]
+                dtc_beta = dtc_out["beta"]
+            else:
+                dtc_answers = None
+                dtc_c_ev = None
+                dtc_beta = None
+        else:
+            dtc_answers = None
+            dtc_c_ev = None
+            dtc_beta = None
         if cfg["learned"]:
             p["learned"] = mbr.interval_probabilities(np.stack([row["logits"] for row in rows]))
 
         def record(view, indices, bounds, utilities):
+            is_dtc_view = view.startswith("dtc_") and dtc_answers is not None
             for k, span, utility in zip(indices, bounds, utilities):
                 kid, vid = accepted[k]
                 s, e = map(int, span)
                 ts = video_times[vid]
                 seconds = [float(ts[s]), float(ts[e - 1])]
                 views[view][kid] = seconds
-                detail[view][kid] = {
+                entry = {
                     "s_step": s, "e_step_exclusive": e, "span_seconds": seconds,
                     "expected_utility": float(utility), "cra_answer": rows[k]["cra_answer"],
                 }
+                if is_dtc_view:
+                    entry["dtc_answer"] = int(dtc_answers[k])
+                    entry["c_ev"] = float(dtc_c_ev[k])
+                    entry["beta"] = float(dtc_beta[k])
+                detail[view][kid] = entry
 
         video_rows = collections.defaultdict(list)
         for i, (_, vid) in enumerate(accepted):
@@ -3640,7 +3742,7 @@ class CRAPipeline(BasePipeline):
         No partial-denominator Acc&GQA is ever emitted as an M2 benchmark.
         Timestamp GT is evaluator-only; MBR never sees it during decoding.
         """
-        spans, detail, skipped = self._m2_mbr_decode(state, segments, questions)
+        spans, detail, skipped = self._m2_mbr_decode(state, segments, questions, split=split)
         expected = self._m2_split_ids(questions, gt, split)
         report = self._m2_coverage_audit(
             split=split, expected=expected, results=results,
@@ -3655,6 +3757,8 @@ class CRAPipeline(BasePipeline):
                 "n_excluded_before_scoring": 0,
                 "n_decoded_without_gt_row": 0}
         for view, predictions in spans.items():
+            is_dtc_view = view.startswith("dtc_")
+            view_results = {} if is_dtc_view else results
             cov_hits = 0
             for vid, annotation in gt.items():
                 for qid, alternatives in annotation["location"].items():
@@ -3663,16 +3767,19 @@ class CRAPipeline(BasePipeline):
                     qa = results[kid]
                     if qa["prediction"] != row["cra_answer"]:
                         raise RuntimeError(f"M2 changed CRA answer at {kid}.")
+                    pred_ans = int(row.get("dtc_answer", qa["prediction"])) if is_dtc_view else qa["prediction"]
+                    if is_dtc_view:
+                        view_results[kid] = {"prediction": pred_ans, "answer": qa["answer"]}
                     matched = False
                     for loc in alternatives:
                         iou, iop = self.metric.get_tIoU(loc, predictions[kid])
                         if iou >= 0.30 and iop >= 0.50:
                             matched = True
                             break
-                    hit = int(matched and qa["prediction"] == qa["answer"])
+                    hit = int(matched and pred_ans == qa["answer"])
                     cov_hits += hit
                     row["gqa_cov_hit"] = hit
-            official = dict(self.metric(predictions, gt, results, gs=False))
+            official = dict(self.metric(predictions, gt, view_results, gs=False))
             official["GQA-cov"] = 100.0 * cov_hits / len(expected)
             official["n_expected"] = len(expected)
             official["n_scored"] = len(expected)
@@ -3797,7 +3904,7 @@ class CRAPipeline(BasePipeline):
                     )
 
                 if m2_state is not None:
-                    self._m2_mbr_collect_batch(m2_state, model_outputs, question_id, predicted, video_frames=video_frames)
+                    self._m2_mbr_collect_batch(m2_state, model_outputs, question_id, predicted, video_frames=video_frames, cra_logits=main_logits)
 
                 if self.v38_minimal_enabled:
                     self._v38_outputs(model_outputs)
