@@ -52,6 +52,8 @@ model:
         clip_model_id: openai/clip-vit-large-patch14
         alpha_m2: 0.5
         batch_size: 512
+        # Bank-Free Dynamic Decoder (eliminates hardcoded 56-window bank; works for any T >= 2)
+        bank_free: true
         # G-CTCK + Priority #3a: Scale-Invariant Continuous-Time Causal Kernel (3 relation families)
         use_continuous_time: true
         use_simul_where: true
@@ -149,9 +151,9 @@ stat:
   eval_test_each_epoch: true
   save_epoch_weights: false
 misc:
-  running_name: qbound_3_8_M2_DTC_GCTCK_seed2024
-  info: 'Q-Bound M2-DTC v2 + G-CTCK: Dual-Space CLIP-L + M2 + P1 Grounded PMI QA +
-    G-CTCK (3-relation continuous-time kernel, BoundaryGuard) + P2a unsupervised
-    Val-calibrated AdaptiveBeta over locked C4+MBR seconds.'
+  running_name: qbound_3_8_M2_DTC_BankFree_GCTCK_seed2024
+  info: 'Q-Bound M2-DTC Bank-Free + G-CTCK: Resolution-agnostic Bank-Free decoder
+    (any T >= 2) + Dual-Space CLIP-L + M2 + P1 Grounded PMI QA + G-CTCK (3-relation
+    continuous-time kernel, BoundaryGuard) + P2a unsupervised Val-calibrated AdaptiveBeta.'
   cuda: '0'
   seed: 2024

@@ -3275,6 +3275,7 @@ class CRAPipeline(BasePipeline):
             "lam_ord": 0.35,
             "tau_anc": 0.05,
             "batch_size": 512,
+            "bank_free": True,
             "use_continuous_time": True,
             "use_simul_where": True,
             "boundary_guard": True,
@@ -3303,7 +3304,7 @@ class CRAPipeline(BasePipeline):
         if unknown_dtc:
             raise ValueError(f"Unknown model.qbound.m2_mbr.dtc options: {sorted(unknown_dtc)}")
         dtc_cfg = {**dtc_defaults, **dtc_raw}
-        for bkey in ("enabled", "use_continuous_time", "use_simul_where", "boundary_guard", "p1_grounded_qa"):
+        for bkey in ("enabled", "bank_free", "use_continuous_time", "use_simul_where", "boundary_guard", "p1_grounded_qa"):
             if type(dtc_cfg[bkey]) is not bool:
                 raise TypeError(f"model.qbound.m2_mbr.dtc.{bkey} must be a boolean.")
         dtc_cfg["clip_model_id"] = str(dtc_cfg["clip_model_id"])
@@ -3598,6 +3599,7 @@ class CRAPipeline(BasePipeline):
                     sigma_0=dtc_cfg["sigma_0"],
                     lam_ord=dtc_cfg["lam_ord"],
                     tau_anc=dtc_cfg["tau_anc"],
+                    bank_free=dtc_cfg["bank_free"],
                     use_continuous_time=dtc_cfg["use_continuous_time"],
                     use_simul_where=dtc_cfg["use_simul_where"],
                     boundary_guard=dtc_cfg["boundary_guard"],

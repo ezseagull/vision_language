@@ -1,27 +1,28 @@
-"""Q-Bound M2-DTC v2 + G-CTCK: Generalized Continuous-Time Causal Grounding (0 LLM, 0 GT temporal).
+"""Q-Bound M2-DTC Bank-Free + G-CTCK: Generalized Continuous-Time Causal Grounding (0 LLM, 0 GT temporal).
 
-Combines four zero-LLM, zero-temporal-GT, 100% inductive components over the
-locked 56-window bank and C4 + MBR seconds decoder:
-1. Dual-Space Fusion (v1): Pretrained CLIP ViT-L/14 text-video alignment on
-   cached CLIP-L [T, 768] frames fused with NExT-QA domain-adapted Q-Bound M2
-   frame evidence.
+Fully generalized, resolution-agnostic (any T >= 2), zero-LLM, zero-temporal-GT,
+100% inductive grounding and QA module:
+1. Dual-Space Fusion: Pretrained CLIP ViT-L/14 text-video alignment on cached
+   CLIP-L [T, 768] frames fused with domain-adapted M2 frame evidence (supports
+   native frame-level `[N, T, 5]` / `[N, T]` inputs for any T, legacy M1
+   `[N, 56, 6]` inside-means adapter at T=32, or pure zero-shot `alpha_m2=0`).
 2. Priority #1 (WHAT — Grounded PMI-Debiased CLIP-L Uncertainty-Gated QA):
    Temporally pools CLIP-L answer similarities using Q-only + directional
-   causal-kernel weights (after/before only, avoiding anchor lock-in on
-   simultaneous clauses), subtracts the Train-only global video mean (PMI
-   debiasing), and fuses with CRA answer logits weighted by CRA normalized
-   Shannon entropy.
+   causal-kernel weights (after/before only), subtracts the Train-only global
+   video mean (PMI debiasing), and fuses with CRA answer logits weighted by
+   CRA normalized Shannon entropy.
 3. G-CTCK + Priority #3a (WHERE — Generalized Continuous-Time Causal Kernel):
    Operates on real sampled-frame timestamps normalized to u_i in [0, 1]
    (scale-invariant to T and FPS) across three temporal relation families
    (after/following/once/as soon as, before/prior to/until, and mid-sentence
-   when/while/during) with one unified weight `lam_ord`, Zero-Injection Default
-   for non-relational questions, and BoundaryGuard against C4 boundary priors.
-4. Priority #2a (WHERE — Evidence-Concentration Adaptive Beta):
-   Modulates the C4 temporal evidence temperature beta_i per question based on
-   1 - H_norm(softmax(z)) using unsupervised BatchNorm-style calibration stats
-   (med_c_ev, std_c_ev) estimated on Val (0 labels) and transferred read-only
-   to Test.
+   when/while/during on WHERE) with one unified weight `lam_ord`, Zero-Injection
+   Default, and BoundaryGuard.
+4. Bank-Free Dynamic Decoder + Priority #2a (WHERE — AdaptiveBeta):
+   Eliminates the hardcoded 56-window bank (`_FOOT` / `_PINV`) and fixed T=32 /
+   496-span grid; builds `SPAN_BOUNDS(T)` dynamically for any T >= 2, modulates
+   C4 temperature `beta_i` using unsupervised BatchNorm-style calibration stats
+   `(med_c_ev, std_c_ev)` estimated on Val and transferred read-only to Test,
+   and decodes via `mbr_select_dynamic`.
 """
 
 import re
@@ -37,7 +38,6 @@ _GCTCK_AFTER_RE = re.compile(r"\b(?:after|following|once|as soon as)\b")
 _GCTCK_BEFORE_RE = re.compile(r"\b(?:before|prior to|until)\b")
 _GCTCK_SIMUL_RE = re.compile(r"\b(?:when|while|during)\b")
 _WORD_RE = re.compile(r"[a-z']+")
-_SPAN_LEN = (m2_mbr._E - m2_mbr._S).astype(np.float64)
 
 # Default continuous-time kernel scales (equivalent to 6/32 and 3.2/32 at T=32).
 DEFAULT_SIGMA_U = 6.0 / 32.0
@@ -53,15 +53,95 @@ def zscore_rows(x: np.ndarray, eps: float = 1e-8) -> np.ndarray:
     return (arr - mean) / std
 
 
+def make_span_geometry(T: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Dynamically construct all half-open spans [s, e) (length >= 2) for any T >= 2.
+
+    For T=32, matches `m2_mbr.SPAN_BOUNDS` (496 spans) and `m2_mbr._CENTER` exactly.
+    """
+    T = int(T)
+    if T < 2:
+        raise ValueError(f"DTC Bank-Free requires T >= 2 frames, got T={T}.")
+    bounds = np.asarray(
+        [(s, e) for s in range(T) for e in range(s + 2, T + 1)],
+        dtype=np.int64,
+    )
+    s_idx = bounds[:, 0]
+    e_idx = bounds[:, 1]
+    center = (s_idx + e_idx - 1) / float(2 * (T - 1))
+    return bounds, s_idx, e_idx, center
+
+
+def mbr_select_dynamic(
+    probabilities: np.ndarray,
+    timestamps: Optional[np.ndarray] = None,
+    *,
+    bounds: Optional[np.ndarray] = None,
+    T: Optional[int] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Resolution-agnostic MBR interval selection for any T >= 2 (steps or seconds).
+
+    Matches `m2_mbr.select` identically when T=32, while supporting arbitrary T
+    (e.g., T=16, 64, 128) without hardcoded 32/496 constants.
+    """
+    p = np.asarray(probabilities, dtype=np.float64)
+    if p.ndim != 2 or not np.isfinite(p).all() or np.any(p < 0) or not np.allclose(p.sum(1), 1.0, rtol=0, atol=1e-8):
+        raise ValueError("mbr_select_dynamic expects normalized probabilities [N, N_spans].")
+
+    if bounds is None:
+        if T is None:
+            if timestamps is not None:
+                T = int(np.asarray(timestamps).reshape(-1).shape[0])
+            else:
+                raise ValueError("mbr_select_dynamic requires either `bounds`, `T`, or `timestamps`.")
+        bounds, _, _, _ = make_span_geometry(T)
+    else:
+        bounds = np.asarray(bounds, dtype=np.int64)
+        if T is None:
+            T = int(bounds[:, 1].max())
+
+    if p.shape[1] != len(bounds):
+        raise ValueError(f"Probabilities width {p.shape[1]} does not match bounds count {len(bounds)}.")
+
+    s_idx, e_idx = bounds[:, 0], bounds[:, 1]
+    if timestamps is None:
+        t = np.arange(T, dtype=np.float64)
+        lo, hi = t[s_idx], t[e_idx - 1]
+        lengths = hi - lo
+        inter = np.maximum(0.0, np.minimum(hi[:, None], hi[None, :]) - np.maximum(lo[:, None], lo[None, :]))
+        union = lengths[:, None] + lengths[None, :] - inter
+        util = ((inter / union >= 0.30) & (inter / lengths[:, None] >= 0.50)).astype(np.float64)
+        scores = p @ util.T
+        choice = scores.argmax(axis=1)
+        return bounds[choice], scores[np.arange(len(choice)), choice]
+
+    t = np.asarray(timestamps, dtype=np.float64).reshape(-1)
+    if t.shape != (T,) or not np.isfinite(t).all() or np.any(t < 0) or np.any(np.diff(t) < 0) or not np.any(np.diff(t) > 0):
+        raise ValueError(f"Invalid timestamps for T={T}.")
+
+    valid = t[e_idx - 1] > t[s_idx]
+    if not np.any(valid):
+        raise ValueError("No positive-duration span among candidate intervals.")
+    b_val = bounds[valid]
+    lo, hi = t[b_val[:, 0]], t[b_val[:, 1] - 1]
+    lengths = hi - lo
+    inter = np.maximum(0.0, np.minimum(hi[:, None], hi[None, :]) - np.maximum(lo[:, None], lo[None, :]))
+    union = lengths[:, None] + lengths[None, :] - inter
+    util = ((inter / union >= 0.30) & (inter / lengths[:, None] >= 0.50)).astype(np.float64)
+    pmass = p[:, valid]
+    denom = pmass.sum(axis=1, keepdims=True)
+    if not np.all(denom > 0):
+        raise RuntimeError("All probability mass fell on zero-duration spans.")
+    scores = (pmass / denom) @ util.T
+    choice = scores.argmax(axis=1)
+    return b_val[choice], scores[np.arange(len(choice)), choice]
+
+
 def normalize_timestamps(
     timestamps: Optional[np.ndarray],
     n: int,
-    T: int = m2_mbr.T,
+    T: int,
 ) -> np.ndarray:
-    """Convert [N, T] real frame timestamps to normalized u in [0, 1] per sample.
-
-    Falls back to uniform linspace(0, 1, T) when timestamps is None.
-    """
+    """Convert [N, T] real frame timestamps to normalized u in [0, 1] per sample."""
     if timestamps is None:
         return np.broadcast_to(np.linspace(0.0, 1.0, T, dtype=np.float64), (n, T)).copy()
     ts = np.asarray(timestamps, dtype=np.float64)
@@ -84,10 +164,6 @@ def parse_temporal_anchor(
       - "after"  : after | following | once | as soon as
       - "before" : before | prior to | until
       - "simul"  : mid-sentence when | while | during (when `allow_simul=True`)
-
-    Returns (None, None) when conflicting directional cues appear, when a
-    simultaneous cue starts the question ("When did..."), or when the extracted
-    anchor clause has fewer than two words.
     """
     q = str(question_text).strip()
     ql = q.lower()
@@ -107,7 +183,6 @@ def parse_temporal_anchor(
     elif m_before:
         direction, match = "before", m_before
     elif m_simul:
-        # Skip leading "When ..." timestamp-seeking questions (no anchor clause).
         if m_simul.start() == 0:
             return None, None
         direction, match = "simul", m_simul
@@ -153,14 +228,15 @@ def build_continuous_kernel(
 
 def _boundary_flags_and_prior(
     questions: Sequence[str],
+    center: np.ndarray,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute C4 boundary flags (is_begin, is_end) and locked [N, 496] prior."""
+    """Compute C4 boundary flags (is_begin, is_end) and dynamic [N, N_spans] prior."""
     tokens = [set(_WORD_RE.findall(str(q).lower())) for q in questions]
     is_begin = np.asarray([bool(w & m2_mbr._BEGIN) for w in tokens], dtype=bool)
     is_end = np.asarray([bool(w & m2_mbr._END) for w in tokens], dtype=bool) & ~is_begin
     c4_prior = -16.0 * (
-        is_begin.astype(np.float64)[:, None] * m2_mbr._CENTER[None, :]
-        + is_end.astype(np.float64)[:, None] * (1.0 - m2_mbr._CENTER[None, :])
+        is_begin.astype(np.float64)[:, None] * center[None, :]
+        + is_end.astype(np.float64)[:, None] * (1.0 - center[None, :])
     )
     return is_begin, is_end, c4_prior
 
@@ -219,12 +295,7 @@ def _apply_causal_kernel_inplace(
     boundary_guard: bool = True,
     allow_simul: bool = True,
 ) -> None:
-    """Add temporal-causal kernel to a [N, T] evidence field in place.
-
-    When `allow_simul=False` (used for Priority #1 Q-only pooling), skips
-    simultaneous ("simul") anchors so only directional after/before anchors
-    shift the QA pooling distribution.
-    """
+    """Add temporal-causal kernel to a [N, T] evidence field in place."""
     if lam_ord <= 0.0 or not p_anc_by_idx:
         return
     T = field.shape[1]
@@ -257,10 +328,7 @@ def _apply_causal_kernel_inplace(
 
 
 def compute_train_video_global_mean(train_dataset) -> np.ndarray:
-    """Compute the [768] global mean L2-normalized CLIP-L frame vector over unique Train videos.
-
-    Strictly inductive: reads only the training split (never Val or Test).
-    """
+    """Compute the [768] global mean L2-normalized CLIP-L frame vector over unique Train videos."""
     if not hasattr(train_dataset, "data") or "video_id" not in train_dataset.data:
         raise ValueError("train_dataset must expose .data['video_id'] to compute PMI mean.")
     train_vids = train_dataset.data["video_id"].astype(str).str.strip().tolist()
@@ -283,11 +351,7 @@ def compute_train_video_global_mean(train_dataset) -> np.ndarray:
 
 
 class CLIPTextAlignmentEncoder:
-    """Frozen CLIP ViT-L/14 text encoder (text tower + text_projection only).
-
-    Deduplicates queries and caches normalized 768-d embeddings in memory so
-    repeated validation/test epochs incur near-zero overhead.
-    """
+    """Frozen CLIP ViT-L/14 text encoder (text tower + text_projection only)."""
 
     def __init__(
         self,
@@ -374,11 +438,7 @@ def compute_p1_grounded_answers(
     p1_weight: float = 1.0,
     p1_q_temp: float = 0.5,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Priority #1: Grounded PMI-Debiased CLIP-L Uncertainty-Gated QA.
-
-    Uses directional (after/before) causal anchors only (`allow_simul=False`)
-    so simultaneous anchor clauses do not distort QA pooling.
-    """
+    """Priority #1: Grounded PMI-Debiased CLIP-L Uncertainty-Gated QA."""
     n = len(questions)
     lg = np.asarray(cra_logits, dtype=np.float64)
     v_mean = np.asarray(v_glob_mean, dtype=np.float64).reshape(-1)
@@ -389,7 +449,6 @@ def compute_p1_grounded_answers(
     if p1_q_temp <= 0:
         raise ValueError(f"p1_q_temp must be > 0, got {p1_q_temp}.")
 
-    # 1. Question-only CLIP-L temporal field + directional causal kernel
     e_q = clip_encoder.encode(list(questions))  # [N, 768]
     sim_q = np.einsum("ntd,nd->nt", v_norm, e_q)  # [N, T]
     f_q = zscore_rows(sim_q)
@@ -411,7 +470,6 @@ def compute_p1_grounded_answers(
     w_q = np.exp((f_q - f_q.max(axis=1, keepdims=True)) / float(p1_q_temp))
     w_q /= np.maximum(w_q.sum(axis=1, keepdims=True), 1e-12)
 
-    # 2. Grounded CLIP-L answer similarity minus Train-only global video mean (PMI debiasing)
     a_flat = [str(answer_choices[i][j]) for i in range(n) for j in range(5)]
     e_a = clip_encoder.encode(a_flat).reshape(n, 5, 768)
     sim_a_all = np.einsum("ntd,ncd->ntc", v_norm, e_a)  # [N, T, 5]
@@ -420,7 +478,6 @@ def compute_p1_grounded_answers(
         - np.einsum("ncd,d->nc", e_a, v_mean)
     )
 
-    # 3. Entropy-gated fusion with CRA logits
     p_cra = np.exp(lg - lg.max(axis=1, keepdims=True))
     p_cra /= np.maximum(p_cra.sum(axis=1, keepdims=True), 1e-12)
     ent_cra = -(p_cra * np.log(np.maximum(p_cra, 1e-12))).sum(axis=1) / np.log(5.0)
@@ -428,16 +485,33 @@ def compute_p1_grounded_answers(
     return comb.argmax(axis=-1).astype(np.int64), comb
 
 
-def compute_c_ev_from_field(dtc_field: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Project [N, 32] field through locked 56-window bank and compute evidence concentration c_ev."""
-    u_mat = np.asarray(dtc_field, dtype=np.float64) @ m2_mbr._FOOT.astype(np.float64).T
-    fields_rec = u_mat @ m2_mbr._PINV.T
-    z = (fields_rec - fields_rec.mean(axis=1, keepdims=True)) / np.maximum(
-        fields_rec.std(axis=1, keepdims=True), 1e-9
+def compute_c_ev_from_field(
+    dtc_field: np.ndarray,
+    *,
+    use_bank56: bool = False,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute evidence concentration c_ev and z-scored field [N, T] for any T >= 2.
+
+    Default (`use_bank56=False`) is fully Bank-Free: operates directly on
+    `dtc_field` without `_FOOT [56, 32]` or `_PINV [32, 56]`.
+    """
+    arr = np.asarray(dtc_field, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] < 2:
+        raise ValueError(f"Expected 2D dtc_field [N, T>=2], got {arr.shape}.")
+    T = arr.shape[1]
+    if use_bank56:
+        if T != m2_mbr.T:
+            raise ValueError(f"Legacy 56-window bank requires T={m2_mbr.T}, got T={T}.")
+        rec = (arr @ m2_mbr._FOOT.astype(np.float64).T) @ m2_mbr._PINV.T
+    else:
+        rec = arr
+
+    z = (rec - rec.mean(axis=1, keepdims=True)) / np.maximum(
+        rec.std(axis=1, keepdims=True), 1e-9
     )
     q_z = np.exp(z - z.max(axis=1, keepdims=True))
     q_z /= np.maximum(q_z.sum(axis=1, keepdims=True), 1e-12)
-    ent_z = -(q_z * np.log(np.maximum(q_z, 1e-12))).sum(axis=1) / np.log(float(m2_mbr.T))
+    ent_z = -(q_z * np.log(np.maximum(q_z, 1e-12))).sum(axis=1) / np.log(float(T))
     c_ev = np.clip(1.0 - ent_z, 0.0, 1.0)
     return c_ev, z
 
@@ -475,7 +549,8 @@ def compute_dtc_window_inside(
 
     v_norm = v_raw / np.maximum(np.linalg.norm(v_raw, axis=-1, keepdims=True), 1e-8)
     u_time = normalize_timestamps(timestamps, n, m2_mbr.T) if use_continuous_time else None
-    is_begin, is_end, _ = _boundary_flags_and_prior(questions)
+    _, _, _, center_32 = make_span_geometry(m2_mbr.T)
+    is_begin, is_end, _ = _boundary_flags_and_prior(questions, center_32)
     p_anc_by_idx, dir_by_idx = (
         _extract_anchor_distributions(
             v_norm, questions, clip_encoder,
@@ -524,11 +599,12 @@ def compute_dtc_window_inside(
 def compute_dtc_v2_probabilities(
     *,
     video_frames: np.ndarray,
-    m2_inside_6: np.ndarray,
     cra_answers: np.ndarray,
     questions: Sequence[str],
     answer_choices: Sequence[Sequence[str]],
     clip_encoder,
+    m2_inside_6: Optional[np.ndarray] = None,
+    m2_frame_field: Optional[np.ndarray] = None,
     timestamps: Optional[np.ndarray] = None,
     cra_logits: Optional[np.ndarray] = None,
     v_glob_mean: Optional[np.ndarray] = None,
@@ -538,6 +614,7 @@ def compute_dtc_v2_probabilities(
     sigma_0: float = DEFAULT_SIGMA_0,
     lam_ord: float = 0.35,
     tau_anc: float = 0.05,
+    bank_free: bool = True,
     use_continuous_time: bool = True,
     use_simul_where: bool = True,
     boundary_guard: bool = True,
@@ -549,37 +626,33 @@ def compute_dtc_v2_probabilities(
     p2a_std_c_ev: Optional[float] = None,
     p2a_max_beta: float = DEFAULT_P2A_MAX_BETA,
 ) -> Dict[str, object]:
-    """End-to-end Q-Bound M2-DTC v2 + G-CTCK inference.
+    """End-to-end Q-Bound M2-DTC Bank-Free + G-CTCK inference for any T >= 2.
 
-    Unsupervised BatchNorm-style calibration for P2a:
-      - If `p2a_med_c_ev` and `p2a_std_c_ev` are provided, uses them read-only
-        (used for Test evaluation with Val-calibrated stats).
-      - If either is None, estimates (median(c_ev), std(c_ev)) unsupervised from
-        the current split's c_ev distribution (used on Val; callers must cache
-        and pass these stats read-only to Test so Test is never used to fit).
+    Supports three M2 evidence input modes:
+      - `m2_frame_field` `[N, T, 5]` or `[N, T]`: native frame-level M2 field (any T).
+      - `m2_inside_6` `[N, 56, 6]`: legacy M1 inside-means adapter (T == 32).
+      - `alpha_m2 == 0.0`: pure zero-shot CLIP-L mode (any T, no M2 required).
 
-    Degenerates cleanly to DTC v1 when `p1_grounded_qa=False`,
-    `boundary_guard=False`, `use_continuous_time=False`,
-    `use_simul_where=False`, and `p2a_adaptive_beta=0.0`.
+    When `bank_free=True` (default), bypasses the legacy 56-window bank
+    projection (`_FOOT` / `_PINV`) completely and constructs dynamic
+    `SPAN_BOUNDS(T)` for any T >= 2.
     """
     n = len(questions)
     v_raw = np.asarray(video_frames, dtype=np.float64)
-    u_m2 = np.asarray(m2_inside_6, dtype=np.float64)
     c_idx = np.asarray(cra_answers, dtype=np.int64)
-    if v_raw.shape != (n, m2_mbr.T, 768):
-        raise ValueError(f"DTC expects video_frames [N,32,768], got {v_raw.shape}.")
-    if u_m2.shape != (n, m2_mbr.N_BANK, 6):
-        raise ValueError(f"DTC expects m2_inside_6 [N,56,6], got {u_m2.shape}.")
+    if v_raw.ndim != 3 or v_raw.shape[0] != n or v_raw.shape[1] < 2 or v_raw.shape[2] != 768:
+        raise ValueError(f"DTC expects video_frames [N, T>=2, 768], got {v_raw.shape}.")
+    T = int(v_raw.shape[1])
     if c_idx.shape != (n,) or np.any((c_idx < 0) | (c_idx >= 5)):
         raise ValueError("DTC expects cra_answers in 0..4.")
 
-    v_norm = v_raw / np.maximum(np.linalg.norm(v_raw, axis=-1, keepdims=True), 1e-8)
-    u_time = normalize_timestamps(timestamps, n, m2_mbr.T) if use_continuous_time else None
-    is_begin, is_end, c4_prior = _boundary_flags_and_prior(questions)
+    bounds, s_idx, e_idx, center = make_span_geometry(T)
+    span_len = (e_idx - s_idx).astype(np.float64)
 
-    # Single anchor extraction pass: directional cues take precedence over simul,
-    # so P1 (allow_simul=False) and WHERE (allow_simul=use_simul_where) share
-    # the exact same anchor bank without encoding anchors twice.
+    v_norm = v_raw / np.maximum(np.linalg.norm(v_raw, axis=-1, keepdims=True), 1e-8)
+    u_time = normalize_timestamps(timestamps, n, T) if use_continuous_time else None
+    is_begin, is_end, c4_prior = _boundary_flags_and_prior(questions, center)
+
     legacy_two_word = (not use_continuous_time) and (not use_simul_where)
     p_anc_by_idx, dir_by_idx = (
         _extract_anchor_distributions(
@@ -629,11 +702,24 @@ def compute_dtc_v2_probabilities(
     qa_embs = clip_encoder.encode(qa_texts)
     clip_qa_field = np.einsum("ntd,nd->nt", v_norm, qa_embs)
 
-    m2_selected_u = u_m2[np.arange(n), :, 1 + pred_answers]
-    m2_field = m2_selected_u @ m2_mbr._PINV.T
-
     dual = zscore_rows(clip_qa_field)
     if alpha_m2 > 0.0:
+        if m2_frame_field is not None:
+            mf = np.asarray(m2_frame_field, dtype=np.float64)
+            if mf.shape == (n, T, 5):
+                m2_field = mf[np.arange(n), :, pred_answers]
+            elif mf.shape == (n, T):
+                m2_field = mf
+            else:
+                raise ValueError(f"Expected m2_frame_field [N,T,5] or [N,T], got {mf.shape}.")
+        elif m2_inside_6 is not None:
+            u_m2 = np.asarray(m2_inside_6, dtype=np.float64)
+            if T != m2_mbr.T or u_m2.shape != (n, m2_mbr.N_BANK, 6):
+                raise ValueError(f"Legacy m2_inside_6 adapter requires T=32 and [N,56,6], got T={T}, {u_m2.shape}.")
+            m2_selected_u = u_m2[np.arange(n), :, 1 + pred_answers]
+            m2_field = m2_selected_u @ m2_mbr._PINV.T
+        else:
+            raise ValueError("alpha_m2 > 0 requires either m2_frame_field or m2_inside_6.")
         dual = dual + float(alpha_m2) * zscore_rows(m2_field)
     dtc_field = zscore_rows(dual)
 
@@ -654,8 +740,8 @@ def compute_dtc_v2_probabilities(
         allow_simul=use_simul_where,
     )
 
-    # Priority #2a (WHERE): Unsupervised-calibrated Evidence-Concentration Adaptive Beta
-    c_ev, z = compute_c_ev_from_field(dtc_field)
+    # Bank-Free (default) or legacy Bank-56 evidence concentration & dynamic span probabilities
+    c_ev, z = compute_c_ev_from_field(dtc_field, use_bank56=(not bank_free))
     if p2a_med_c_ev is None or p2a_std_c_ev is None:
         med_c_ev = float(np.median(c_ev))
         std_c_ev = float(np.std(c_ev))
@@ -664,7 +750,7 @@ def compute_dtc_v2_probabilities(
         std_c_ev = float(p2a_std_c_ev)
 
     cs = np.concatenate([np.zeros((n, 1), dtype=np.float64), np.cumsum(z, axis=1)], axis=1)
-    t_g = (cs[:, m2_mbr._E] - cs[:, m2_mbr._S]) / np.sqrt(_SPAN_LEN)[None, :]
+    t_g = (cs[:, e_idx] - cs[:, s_idx]) / np.sqrt(span_len)[None, :]
 
     if p2a_adaptive_beta > 0.0:
         beta = 1.0 + float(p2a_adaptive_beta) * np.maximum(0.0, c_ev - med_c_ev) / max(std_c_ev, 1e-6)
@@ -674,9 +760,11 @@ def compute_dtc_v2_probabilities(
         beta = np.ones(n, dtype=np.float64)
         logits = t_g + c4_prior
 
-    p_dtc = m2_mbr.interval_probabilities(logits)
+    mass = np.exp(logits - logits.max(axis=1, keepdims=True))
+    p_dtc = mass / np.maximum(mass.sum(axis=1, keepdims=True), 1e-12)
     return {
         "probabilities": p_dtc,
+        "span_bounds": bounds,
         "answers": pred_answers,
         "field": dtc_field,
         "c_ev": c_ev,
