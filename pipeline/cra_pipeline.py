@@ -2864,8 +2864,12 @@ class CRAPipeline(BasePipeline):
                         int(values.get("n_scored", -1)) != expected or
                         int(values.get("n_expected", -1)) != expected):
                     raise RuntimeError(f"M2 {split} attempted to print partial benchmark results.")
-                self.monitor.log_info(f"\n{split.upper()} {expected}/{expected} | " +
+                self.monitor.log_info(f"\n{split.upper()} {expected}/{expected} [C4 ] | " +
                                       " | ".join(f"{m}={float(values[m]):.4f}" for m in names))
+                dtc_values = score.get(f"{split}_v38_m2_mbr_dtc_seconds")
+                if isinstance(dtc_values, dict) and int(dtc_values.get("n_scored", -1)) == expected:
+                    self.monitor.log_info(f"\n{split.upper()} {expected}/{expected} [DTC] | " +
+                                          " | ".join(f"{m}={float(dtc_values[m]):.4f}" for m in names))
             self.monitor.log_info("\n")
             return
 
@@ -3259,20 +3263,48 @@ class CRAPipeline(BasePipeline):
         options = self._qbound_config().get("m2_mbr", {}) if self._qbound_enabled() else {}
         if not isinstance(options, dict):
             raise TypeError("model.qbound.m2_mbr must be a mapping.")
-        defaults = {"enabled": False, "references": True, "compare_steps": True, "learned": False}
-        unknown = set(options) - set(defaults)
+        bool_defaults = {"enabled": False, "references": True, "compare_steps": True, "learned": False}
+        dtc_defaults = {
+            "enabled": False,
+            "clip_model_id": "openai/clip-vit-large-patch14",
+            "alpha_m2": 0.50,
+            "sigma": 6.0,
+            "lam_ord": 0.35,
+            "tau_anc": 0.05,
+            "batch_size": 512,
+        }
+        unknown = set(options) - (set(bool_defaults) | {"dtc"})
         if unknown:
             raise ValueError(f"Unknown model.qbound.m2_mbr options: {sorted(unknown)}")
-        cfg = {**defaults, **options}
+        cfg = {key: options.get(key, val) for key, val in bool_defaults.items()}
         for key, value in cfg.items():
             if type(value) is not bool:
                 raise TypeError(f"model.qbound.m2_mbr.{key} must be a boolean.")
+        dtc_raw = options.get("dtc", {})
+        if dtc_raw is None:
+            dtc_raw = {}
+        if not isinstance(dtc_raw, dict):
+            raise TypeError("model.qbound.m2_mbr.dtc must be a mapping.")
+        unknown_dtc = set(dtc_raw) - set(dtc_defaults)
+        if unknown_dtc:
+            raise ValueError(f"Unknown model.qbound.m2_mbr.dtc options: {sorted(unknown_dtc)}")
+        dtc_cfg = {**dtc_defaults, **dtc_raw}
+        if type(dtc_cfg["enabled"]) is not bool:
+            raise TypeError("model.qbound.m2_mbr.dtc.enabled must be a boolean.")
+        dtc_cfg["clip_model_id"] = str(dtc_cfg["clip_model_id"])
+        for fkey in ("alpha_m2", "sigma", "lam_ord", "tau_anc"):
+            dtc_cfg[fkey] = float(dtc_cfg[fkey])
+        dtc_cfg["batch_size"] = int(dtc_cfg["batch_size"])
+        cfg["dtc"] = dtc_cfg
+        self._m2_dtc_encoder = None
         if not cfg["enabled"]:
             return cfg, None
         if not self.v38_m1_enabled or str(self.cfgs["dataset"]["name"]).lower() != "nextgqa":
             raise ValueError("M2 MBR evaluation requires NExT-GQA and the 3.8-m1 backbone.")
-        if not (cfg["references"] or cfg["learned"]):
+        if not (cfg["references"] or cfg["learned"] or dtc_cfg["enabled"]):
             raise ValueError("M2 MBR requires at least one evaluation arm.")
+        if dtc_cfg["enabled"] and not cfg["references"]:
+            raise ValueError("M2 DTC requires m2_mbr.references=true for M2 inside scores.")
         # Deferred import: old configurations do not need the new companion.
         from . import m2_mbr
         return cfg, m2_mbr
@@ -3329,7 +3361,7 @@ class CRAPipeline(BasePipeline):
                 "not by using a synthetic 32-point linspace."
             )
 
-    def _m2_mbr_collect_batch(self, state, model_outputs, qids, prediction):
+    def _m2_mbr_collect_batch(self, state, model_outputs, qids, prediction, video_frames=None):
         """Collect only inference inputs. QA labels and timestamps do not enter here."""
         mbr = self._m2_mbr
         cfg = self._m2_mbr_config
@@ -3402,6 +3434,16 @@ class CRAPipeline(BasePipeline):
                 if not np.isfinite(logits[i]).all():
                     raise ValueError(f"Non-finite M2 span logits at {kid}.")
                 row["logits"] = logits[i].copy()
+            if cfg["dtc"]["enabled"]:
+                if video_frames is None:
+                    raise ValueError("M2 DTC requires raw CLIP-L video_frames during evaluation.")
+                vid_key = self._r1_key_video_id(kid)
+                vmap = state.setdefault("video_frames", {})
+                if vid_key not in vmap:
+                    vf_i = video_frames[i].detach().half().cpu().numpy()
+                    if vf_i.shape != (mbr.T, 768):
+                        raise ValueError(f"M2 DTC expects [32,768] CLIP-L frames at {kid}, got {vf_i.shape}.")
+                    vmap[vid_key] = vf_i
             state["rows"][kid] = row
 
     def _m2_mbr_decode(self, state, segments, questions):
@@ -3409,7 +3451,8 @@ class CRAPipeline(BasePipeline):
         mbr = self._m2_mbr
         cfg = self._m2_mbr_config
         skipped = dict(state["excluded"])
-        names = (["c2", "c4"] if cfg["references"] else []) + (["learned"] if cfg["learned"] else [])
+        dtc_enabled = bool(cfg.get("dtc", {}).get("enabled", False))
+        names = (["c2", "c4"] if cfg["references"] else []) + (["dtc"] if dtc_enabled else []) + (["learned"] if cfg["learned"] else [])
         modes = ("seconds", "steps") if cfg["compare_steps"] else ("seconds",)
         views = {f"{name}_{mode}": {} for name in names for mode in modes}
         detail = {view: {} for view in views}
@@ -3449,11 +3492,41 @@ class CRAPipeline(BasePipeline):
         rows = [state["rows"][kid] for kid, _ in accepted]
         p = {}
         if cfg["references"]:
-            p.update(mbr.locked_reference_probabilities(
-                np.stack([row["inside"] for row in rows]),
-                np.asarray([row["cra_answer"] for row in rows], dtype=np.int64),
-                [question_text[kid] for kid, _ in accepted],
-            ))
+            inside_stack = np.stack([row["inside"] for row in rows])
+            cra_ans_arr = np.asarray([row["cra_answer"] for row in rows], dtype=np.int64)
+            accepted_qs = [question_text[kid] for kid, _ in accepted]
+            p.update(mbr.locked_reference_probabilities(inside_stack, cra_ans_arr, accepted_qs))
+            if dtc_enabled:
+                ans_cols = [f"a{j}" for j in range(5)]
+                if not set(ans_cols).issubset(questions.columns):
+                    raise ValueError(f"M2 DTC requires answer candidate columns {ans_cols} in CSV.")
+                ans_map = {}
+                for vals in questions[["video_id", "qid", *ans_cols]].itertuples(index=False, name=None):
+                    ans_map[f"{vals[0]}_{vals[1]}"] = [str(v) for v in vals[2:]]
+                vmap = state.get("video_frames", {})
+                v_stack = np.stack([vmap[vid] for _, vid in accepted], axis=0)
+                ans_choices = [ans_map[kid] for kid, _ in accepted]
+                from modules.qbound.dtc import CLIPTextAlignmentEncoder, compute_dtc_window_inside
+                dtc_cfg = cfg["dtc"]
+                if self._m2_dtc_encoder is None:
+                    self._m2_dtc_encoder = CLIPTextAlignmentEncoder(
+                        model_id=dtc_cfg["clip_model_id"],
+                        device=self._model_device(),
+                        batch_size=dtc_cfg["batch_size"],
+                    )
+                u_dtc_6, _ = compute_dtc_window_inside(
+                    video_frames=v_stack,
+                    m2_inside_6=inside_stack,
+                    cra_answers=cra_ans_arr,
+                    questions=accepted_qs,
+                    answer_choices=ans_choices,
+                    clip_encoder=self._m2_dtc_encoder,
+                    alpha_m2=dtc_cfg["alpha_m2"],
+                    sigma=dtc_cfg["sigma"],
+                    lam_ord=dtc_cfg["lam_ord"],
+                    tau_anc=dtc_cfg["tau_anc"],
+                )
+                p["dtc"] = mbr.locked_reference_probabilities(u_dtc_6, cra_ans_arr, accepted_qs)["c4"]
         if cfg["learned"]:
             p["learned"] = mbr.interval_probabilities(np.stack([row["logits"] for row in rows]))
 
@@ -3659,7 +3732,7 @@ class CRAPipeline(BasePipeline):
                 "tail_count": 0, "tail_sum": collections.Counter(),
             }
 
-        m2_state = {"rows": {}, "excluded": {}} if self._m2_mbr is not None else None
+        m2_state = {"rows": {}, "excluded": {}, "video_frames": {}} if self._m2_mbr is not None else None
         qbound_stat_sums = collections.defaultdict(float)
         qbound_stat_count = 0
         saw_time_param = False
@@ -3724,7 +3797,7 @@ class CRAPipeline(BasePipeline):
                     )
 
                 if m2_state is not None:
-                    self._m2_mbr_collect_batch(m2_state, model_outputs, question_id, predicted)
+                    self._m2_mbr_collect_batch(m2_state, model_outputs, question_id, predicted, video_frames=video_frames)
 
                 if self.v38_minimal_enabled:
                     self._v38_outputs(model_outputs)

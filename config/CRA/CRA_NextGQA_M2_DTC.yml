@@ -1,0 +1,139 @@
+dataset:
+  name: nextgqa
+  csv_path: /content/data/nextgqa
+  features_path: /content/data/nextqa/video_feature/CLIPL
+  causal_feature_path: /content/data/nextgqa/causal_feature
+  vocab_path: null
+  batch_size: 64
+  m1_grouped_batch: true
+  num_thread_reader: 4
+  qmax_words: 30
+  amax_words: 38
+  max_feats: 32
+  mc: 5
+  a2id: null
+  feat_type: CLIPL
+model:
+  name: CRA
+  baseline: refine
+  lan: RoBERTa
+  lan_weight_path: roberta-base
+  feature_dim: 768
+  word_dim: 768
+  d_model: 768
+  d_ff: 768
+  num_layers: 2
+  num_heads: 8
+  dropout: 0.3
+  vocab_size: 50265
+  n_negs: 1
+  prop_num: 1
+  sigma: 3.0
+  gamma: 1
+  lamb: 0.15
+  window_sizes:
+  - 1
+  - 3
+  - 5
+  time_penalty: null
+  do: false
+  vg_loss: 1
+  vote: 0
+  qbound:
+    enabled: true
+    version: 3.8-m1
+    m2_mbr:
+      enabled: true
+      references: true
+      compare_steps: true
+      learned: false
+      dtc:
+        enabled: true
+        clip_model_id: openai/clip-vit-large-patch14
+        alpha_m2: 0.5
+        sigma: 6.0
+        lam_ord: 0.35
+        tau_anc: 0.05
+        batch_size: 512
+    language_pooling_mode: masked
+    require_question_only: true
+    require_token_question: true
+    detach_backbone_inputs: true
+    hidden_dim: 256
+    dropout: 0.3
+    num_question_heads: 4
+    question_ff_multiplier: 2
+    grounding_loss:
+      enabled: true
+      loss_weight: 1.0
+      temperature: 0.07
+    predictive_loss:
+      enabled: false
+      loss_weight: 0.0
+    support_graph_mode: fixed
+    support_predictor_enabled: false
+    pair_loss:
+      enabled: false
+      loss_weight: 0.0
+      temperature: 0.07
+      margin: 0.0
+      gradient_audit_every: 0
+    v38:
+      widths:
+      - 2
+      - 4
+      - 8
+      - 16
+      prior_mode: scale_balanced
+      include_tail: true
+      detach_answer_embeddings: true
+      projection_dim: 256
+      gamma: 0.25
+      window_temperature: 0.1
+      candidate_temperature: 0.1
+      question_loss_weight: 1.0
+      answer_loss_weight: 1.0
+      gradient_audit_every: 100
+optim:
+  pipeline: cra
+  optimizer: Adam
+  loss:
+    ce:
+      vq: 1
+      vqa: 1
+    align:
+      g: 0.5
+  clip: 12
+  lr: 1.0e-05
+  weight_decay: 0
+  amsgrad: true
+  qbound_lr: 5.0e-05
+  qbound_v38_lr: 5.0e-05
+  qbound_v38_weight_decay: 0.0
+  epochs: 15
+  save_period: 1
+  lr_scheduler: warmup
+  step_size: 1
+  stop_after_epoch: 15
+stat:
+  monitor:
+    mode: max
+    metric: v38_m2_c4_acc_gqa
+    early_stop: 15
+    vis: false
+    display_port: 8099
+  record_dir: ./output
+  m2_eval_checkpoint: /content/drive/MyDrive/output_5/qbound_3_8_M2_final/checkpoint/model_best_m2_c4_gqa.pth
+  init_from_checkpoint: null
+  resume: null
+  resume_strict: true
+  resume_optimizer_strict: true
+  save_val_predictions: true
+  eval_test_each_epoch: true
+  save_epoch_weights: false
+misc:
+  running_name: qbound_3_8_M2_DTC_seed2024
+  info: 'Q-Bound M2-DTC: Dual-Space CLIP-L + M2 evidence with Decaying Causal Temporal
+    Kernel (sigma=6.0, lam_ord=0.35, alpha_m2=0.50) over locked C4+MBR seconds.'
+  cuda: '0'
+  seed: 2024
