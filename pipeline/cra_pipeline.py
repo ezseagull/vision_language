@@ -3286,7 +3286,10 @@ class CRAPipeline(BasePipeline):
             "p2a_adaptive_beta": 0.50,
             "p2a_med_c_ev": None,
             "p2a_std_c_ev": None,
+            "p2a_q_med_c_ev": None,
+            "p2a_q_std_c_ev": None,
             "p2a_max_beta": 2.5,
+            "unified_what_where": True,
         }
         unknown = set(options) - (set(bool_defaults) | {"dtc"})
         if unknown:
@@ -3304,7 +3307,10 @@ class CRAPipeline(BasePipeline):
         if unknown_dtc:
             raise ValueError(f"Unknown model.qbound.m2_mbr.dtc options: {sorted(unknown_dtc)}")
         dtc_cfg = {**dtc_defaults, **dtc_raw}
-        for bkey in ("enabled", "bank_free", "use_continuous_time", "use_simul_where", "boundary_guard", "p1_grounded_qa"):
+        for bkey in (
+            "enabled", "bank_free", "use_continuous_time", "use_simul_where",
+            "boundary_guard", "p1_grounded_qa", "unified_what_where",
+        ):
             if type(dtc_cfg[bkey]) is not bool:
                 raise TypeError(f"model.qbound.m2_mbr.dtc.{bkey} must be a boolean.")
         dtc_cfg["clip_model_id"] = str(dtc_cfg["clip_model_id"])
@@ -3313,11 +3319,13 @@ class CRAPipeline(BasePipeline):
             "p1_weight", "p1_q_temp", "p2a_adaptive_beta", "p2a_max_beta",
         ):
             dtc_cfg[fkey] = float(dtc_cfg[fkey])
-        for opt_fkey in ("p2a_med_c_ev", "p2a_std_c_ev"):
+        for opt_fkey in ("p2a_med_c_ev", "p2a_std_c_ev", "p2a_q_med_c_ev", "p2a_q_std_c_ev"):
             if dtc_cfg[opt_fkey] is not None:
                 dtc_cfg[opt_fkey] = float(dtc_cfg[opt_fkey])
         if (dtc_cfg["p2a_med_c_ev"] is None) != (dtc_cfg["p2a_std_c_ev"] is None):
             raise ValueError("p2a_med_c_ev and p2a_std_c_ev must both be set or both be null.")
+        if (dtc_cfg["p2a_q_med_c_ev"] is None) != (dtc_cfg["p2a_q_std_c_ev"] is None):
+            raise ValueError("p2a_q_med_c_ev and p2a_q_std_c_ev must both be set or both be null.")
         dtc_cfg["batch_size"] = int(dtc_cfg["batch_size"])
         if dtc_cfg["pmi_mean_path"] is not None:
             dtc_cfg["pmi_mean_path"] = str(dtc_cfg["pmi_mean_path"])
@@ -3325,6 +3333,7 @@ class CRAPipeline(BasePipeline):
         self._m2_dtc_encoder = None
         self._m2_dtc_v_glob_mean = None
         self._m2_dtc_c_ev_calib = None
+        self._m2_dtc_c_ev_q_calib = None
         if not cfg["enabled"]:
             return cfg, None
         if not self.v38_m1_enabled or str(self.cfgs["dataset"]["name"]).lower() != "nextgqa":
@@ -3572,6 +3581,8 @@ class CRAPipeline(BasePipeline):
                 v_glob_mean = self._get_m2_dtc_v_glob_mean() if dtc_cfg["p1_grounded_qa"] else None
                 med_c_ev = dtc_cfg["p2a_med_c_ev"]
                 std_c_ev = dtc_cfg["p2a_std_c_ev"]
+                med_c_ev_q = dtc_cfg["p2a_q_med_c_ev"]
+                std_c_ev_q = dtc_cfg["p2a_q_std_c_ev"]
                 if med_c_ev is None and dtc_cfg["p2a_adaptive_beta"] > 0.0:
                     if split == "val" or split is None:
                         med_c_ev, std_c_ev = None, None
@@ -3583,6 +3594,22 @@ class CRAPipeline(BasePipeline):
                                 "p2a_med_c_ev and p2a_std_c_ev explicitly in config."
                             )
                         med_c_ev, std_c_ev = self._m2_dtc_c_ev_calib
+                if (
+                    dtc_cfg["unified_what_where"]
+                    and dtc_cfg["p1_grounded_qa"]
+                    and med_c_ev_q is None
+                    and dtc_cfg["p2a_adaptive_beta"] > 0.0
+                ):
+                    if split == "val" or split is None:
+                        med_c_ev_q, std_c_ev_q = None, None
+                    else:
+                        if self._m2_dtc_c_ev_q_calib is None:
+                            raise RuntimeError(
+                                f"Unified WHAT AdaptiveBeta on '{split}' requires Val-calibrated "
+                                "(p2a_q_med_c_ev, p2a_q_std_c_ev). Run val evaluation first or set "
+                                "them explicitly in config."
+                            )
+                        med_c_ev_q, std_c_ev_q = self._m2_dtc_c_ev_q_calib
                 dtc_out = compute_dtc_v2_probabilities(
                     video_frames=v_stack,
                     m2_inside_6=inside_stack,
@@ -3609,10 +3636,15 @@ class CRAPipeline(BasePipeline):
                     p2a_adaptive_beta=dtc_cfg["p2a_adaptive_beta"],
                     p2a_med_c_ev=med_c_ev,
                     p2a_std_c_ev=std_c_ev,
+                    p2a_q_med_c_ev=med_c_ev_q,
+                    p2a_q_std_c_ev=std_c_ev_q,
                     p2a_max_beta=dtc_cfg["p2a_max_beta"],
+                    unified_what_where=dtc_cfg["unified_what_where"],
                 )
                 if dtc_cfg["p2a_med_c_ev"] is None and split == "val":
                     self._m2_dtc_c_ev_calib = dtc_out["c_ev_calib"]
+                if dtc_cfg["p2a_q_med_c_ev"] is None and split == "val" and dtc_out.get("c_ev_q_calib") is not None:
+                    self._m2_dtc_c_ev_q_calib = dtc_out["c_ev_q_calib"]
                 p["dtc"] = dtc_out["probabilities"]
                 dtc_answers = dtc_out["answers"]
                 dtc_c_ev = dtc_out["c_ev"]

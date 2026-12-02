@@ -596,6 +596,191 @@ def compute_dtc_window_inside(
     return u_dtc_6, dtc_field
 
 
+
+def compute_span_posterior(
+    *,
+    raw_field: np.ndarray,
+    s_idx: np.ndarray,
+    e_idx: np.ndarray,
+    c4_prior: np.ndarray,
+    p_anc_by_idx: Dict[int, np.ndarray],
+    dir_by_idx: Dict[int, str],
+    is_begin: np.ndarray,
+    is_end: np.ndarray,
+    u_time: Optional[np.ndarray] = None,
+    use_continuous_time: bool = True,
+    sigma: float = 6.0,
+    sigma_u: float = DEFAULT_SIGMA_U,
+    sigma_0: float = DEFAULT_SIGMA_0,
+    lam_ord: float = 0.35,
+    boundary_guard: bool = True,
+    allow_simul: bool = True,
+    use_bank56: bool = False,
+    p2a_adaptive_beta: float = 0.50,
+    p2a_med_c_ev: Optional[float] = None,
+    p2a_std_c_ev: Optional[float] = None,
+    p2a_max_beta: float = DEFAULT_P2A_MAX_BETA,
+) -> Dict[str, object]:
+    """Single shared Bank-Free span posterior operator for BOTH WHAT and WHERE.
+
+    Preserves the exact verified M2-DTC v3 equations:
+      1) Scale-invariant exponential G-CTCK causal kernel (_apply_causal_kernel_inplace)
+      2) Evidence concentration c_ev & z-score normalization (compute_c_ev_from_field)
+      3) Matched-filter scan statistic t_g = sum_{t in g} z_t / sqrt(|g|)
+      4) Unsupervised one-sided adaptive beta in [1.0, p2a_max_beta]
+      5) Span posterior P(g) = softmax_g(beta * t_g + c4_prior)
+    """
+    field = np.asarray(raw_field, dtype=np.float64).copy()
+    n = field.shape[0]
+    span_len = (e_idx - s_idx).astype(np.float64)
+
+    _apply_causal_kernel_inplace(
+        field,
+        p_anc_by_idx,
+        dir_by_idx,
+        is_begin,
+        is_end,
+        u_time=u_time,
+        use_continuous_time=use_continuous_time,
+        sigma=sigma,
+        sigma_u=sigma_u,
+        sigma_0=sigma_0,
+        lam_ord=lam_ord,
+        boundary_guard=boundary_guard,
+        allow_simul=allow_simul,
+    )
+
+    c_ev, z = compute_c_ev_from_field(field, use_bank56=use_bank56)
+    if p2a_med_c_ev is None or p2a_std_c_ev is None:
+        med_c_ev = float(np.median(c_ev))
+        std_c_ev = float(np.std(c_ev))
+    else:
+        med_c_ev = float(p2a_med_c_ev)
+        std_c_ev = float(p2a_std_c_ev)
+
+    cs = np.concatenate([np.zeros((n, 1), dtype=np.float64), np.cumsum(z, axis=1)], axis=1)
+    t_g = (cs[:, e_idx] - cs[:, s_idx]) / np.sqrt(span_len)[None, :]
+
+    if p2a_adaptive_beta > 0.0:
+        beta = 1.0 + float(p2a_adaptive_beta) * np.maximum(0.0, c_ev - med_c_ev) / max(std_c_ev, 1e-6)
+        beta = np.clip(beta, 1.0, float(p2a_max_beta))
+        logits = beta[:, None] * t_g + c4_prior
+    else:
+        beta = np.ones(n, dtype=np.float64)
+        logits = t_g + c4_prior
+
+    mass = np.exp(logits - logits.max(axis=1, keepdims=True))
+    probs = mass / np.maximum(mass.sum(axis=1, keepdims=True), 1e-12)
+    return {
+        "probabilities": probs,
+        "field": field,
+        "c_ev": c_ev,
+        "beta": beta,
+        "z": z,
+        "c_ev_calib": (med_c_ev, std_c_ev),
+    }
+
+
+def compute_unified_what_answers(
+    *,
+    v_norm: np.ndarray,
+    cra_logits: np.ndarray,
+    questions: Sequence[str],
+    answer_choices: Sequence[Sequence[str]],
+    clip_encoder,
+    v_glob_mean: np.ndarray,
+    s_idx: np.ndarray,
+    e_idx: np.ndarray,
+    c4_prior: np.ndarray,
+    p_anc_by_idx: Dict[int, np.ndarray],
+    dir_by_idx: Dict[int, str],
+    is_begin: np.ndarray,
+    is_end: np.ndarray,
+    u_time: Optional[np.ndarray] = None,
+    use_continuous_time: bool = True,
+    sigma: float = 6.0,
+    sigma_u: float = DEFAULT_SIGMA_U,
+    sigma_0: float = DEFAULT_SIGMA_0,
+    lam_ord: float = 0.35,
+    boundary_guard: bool = True,
+    use_bank56: bool = False,
+    p1_weight: float = 1.0,
+    p2a_adaptive_beta: float = 0.50,
+    p2a_q_med_c_ev: Optional[float] = None,
+    p2a_q_std_c_ev: Optional[float] = None,
+    p2a_max_beta: float = DEFAULT_P2A_MAX_BETA,
+) -> Tuple[np.ndarray, np.ndarray, Tuple[float, float]]:
+    """Unified WHAT branch via shared span posterior + parameter-free BayesAdapt.
+
+    Uses the EXACT SAME `compute_span_posterior` operator (including `c4_prior`,
+    G-CTCK, scan statistic `t_g`, and unsupervised `beta_q`) as WHERE, then
+    extracts frame weights with ZERO extra hyperparameters (no fixed tau_q):
+        m_Q(t) = sum_{g ni t} P_Q(g | V, q) = P(t in G | V, q)
+        w_Q(t) = softmax_t(log m_Q(t) + beta_q * z_Q(t))
+    """
+    n, T, _ = v_norm.shape
+    lg = np.asarray(cra_logits, dtype=np.float64)
+    v_mean = np.asarray(v_glob_mean, dtype=np.float64).reshape(-1)
+    if lg.shape != (n, 5) or not np.isfinite(lg).all():
+        raise ValueError(f"Unified WHAT expects finite cra_logits [N, 5], got {lg.shape}.")
+    if v_mean.shape != (768,) or not np.isfinite(v_mean).all():
+        raise ValueError(f"Unified WHAT expects finite v_glob_mean [768], got {v_mean.shape}.")
+
+    e_q = clip_encoder.encode(list(questions))  # [N, 768]
+    sim_q = np.einsum("ntd,nd->nt", v_norm, e_q)  # [N, T]
+
+    post_q = compute_span_posterior(
+        raw_field=zscore_rows(sim_q),
+        s_idx=s_idx,
+        e_idx=e_idx,
+        c4_prior=c4_prior,
+        p_anc_by_idx=p_anc_by_idx,
+        dir_by_idx=dir_by_idx,
+        is_begin=is_begin,
+        is_end=is_end,
+        u_time=u_time,
+        use_continuous_time=use_continuous_time,
+        sigma=sigma,
+        sigma_u=sigma_u,
+        sigma_0=sigma_0,
+        lam_ord=lam_ord,
+        boundary_guard=boundary_guard,
+        allow_simul=False,
+        use_bank56=use_bank56,
+        p2a_adaptive_beta=p2a_adaptive_beta,
+        p2a_med_c_ev=p2a_q_med_c_ev,
+        p2a_std_c_ev=p2a_q_std_c_ev,
+        p2a_max_beta=p2a_max_beta,
+    )
+    p_q = post_q["probabilities"]  # [N, N_spans]
+    beta_q = post_q["beta"]        # [N]
+    z_q = post_q["z"]              # [N, T]
+
+    n_spans = len(s_idx)
+    inc_mat = np.zeros((n_spans, T), dtype=np.float64)
+    for g_idx in range(n_spans):
+        inc_mat[g_idx, s_idx[g_idx]:e_idx[g_idx]] = 1.0
+    m_q = np.clip(p_q @ inc_mat, 1e-12, 1.0)
+
+    log_w = np.log(m_q) + beta_q[:, None] * z_q
+    w_q = np.exp(log_w - log_w.max(axis=1, keepdims=True))
+    w_q /= np.maximum(w_q.sum(axis=1, keepdims=True), 1e-12)
+
+    a_flat = [str(answer_choices[i][j]) for i in range(n) for j in range(5)]
+    e_a = clip_encoder.encode(a_flat).reshape(n, 5, 768)
+    sim_a_all = np.einsum("ntd,ncd->ntc", v_norm, e_a)
+    clip_a_pmi = (
+        np.einsum("nt,ntc->nc", w_q, sim_a_all)
+        - np.einsum("ncd,d->nc", e_a, v_mean)
+    )
+
+    p_cra = np.exp(lg - lg.max(axis=1, keepdims=True))
+    p_cra /= np.maximum(p_cra.sum(axis=1, keepdims=True), 1e-12)
+    ent_cra = -(p_cra * np.log(np.maximum(p_cra, 1e-12))).sum(axis=1) / np.log(5.0)
+    comb = zscore_rows(lg) + (float(p1_weight) * ent_cra[:, None]) * zscore_rows(clip_a_pmi)
+    return comb.argmax(axis=-1).astype(np.int64), comb, post_q["c_ev_calib"]
+
+
 def compute_dtc_v2_probabilities(
     *,
     video_frames: np.ndarray,
@@ -624,18 +809,21 @@ def compute_dtc_v2_probabilities(
     p2a_adaptive_beta: float = 0.50,
     p2a_med_c_ev: Optional[float] = None,
     p2a_std_c_ev: Optional[float] = None,
+    p2a_q_med_c_ev: Optional[float] = None,
+    p2a_q_std_c_ev: Optional[float] = None,
     p2a_max_beta: float = DEFAULT_P2A_MAX_BETA,
+    unified_what_where: bool = True,
 ) -> Dict[str, object]:
     """End-to-end Q-Bound M2-DTC Bank-Free + G-CTCK inference for any T >= 2.
 
-    Supports three M2 evidence input modes:
-      - `m2_frame_field` `[N, T, 5]` or `[N, T]`: native frame-level M2 field (any T).
-      - `m2_inside_6` `[N, 56, 6]`: legacy M1 inside-means adapter (T == 32).
-      - `alpha_m2 == 0.0`: pure zero-shot CLIP-L mode (any T, no M2 required).
+    When `unified_what_where=True` (default), BOTH WHAT and WHERE share the exact
+    same `compute_span_posterior` operator (preserving 100% of M2-DTC v3's
+    verified scan statistic `t_g`, exponential G-CTCK, one-sided `beta >= 1.0`,
+    and `c4_prior = -16`), while eliminating the separate WHAT heuristic and
+    fixed `p1_q_temp=0.5` via parameter-free `BayesAdapt`.
 
-    When `bank_free=True` (default), bypasses the legacy 56-window bank
-    projection (`_FOOT` / `_PINV`) completely and constructs dynamic
-    `SPAN_BOUNDS(T)` for any T >= 2.
+    Setting `unified_what_where=False` reproduces the legacy M2-DTC v3 path
+    bit-for-bit.
     """
     n = len(questions)
     v_raw = np.asarray(video_frames, dtype=np.float64)
@@ -647,7 +835,6 @@ def compute_dtc_v2_probabilities(
         raise ValueError("DTC expects cra_answers in 0..4.")
 
     bounds, s_idx, e_idx, center = make_span_geometry(T)
-    span_len = (e_idx - s_idx).astype(np.float64)
 
     v_norm = v_raw / np.maximum(np.linalg.norm(v_raw, axis=-1, keepdims=True), 1e-8)
     u_time = normalize_timestamps(timestamps, n, T) if use_continuous_time else None
@@ -667,37 +854,68 @@ def compute_dtc_v2_probabilities(
         else ({}, {})
     )
 
-    # Priority #1 (WHAT): Grounded PMI-Debiased CLIP-L Uncertainty-Gated QA
+    # 1) WHAT branch
+    c_ev_q_calib = None
     if p1_grounded_qa:
         if cra_logits is None:
             raise ValueError("DTC Priority #1 requires cra_logits [N, 5].")
         if v_glob_mean is None:
             raise ValueError("DTC Priority #1 requires Train-only v_glob_mean [768].")
-        pred_answers, _ = compute_p1_grounded_answers(
-            v_norm=v_norm,
-            cra_logits=cra_logits,
-            questions=questions,
-            answer_choices=answer_choices,
-            clip_encoder=clip_encoder,
-            v_glob_mean=v_glob_mean,
-            p_anc_by_idx=p_anc_by_idx,
-            dir_by_idx=dir_by_idx,
-            is_begin=is_begin,
-            is_end=is_end,
-            u_time=u_time,
-            use_continuous_time=use_continuous_time,
-            sigma=sigma,
-            sigma_u=sigma_u,
-            sigma_0=sigma_0,
-            lam_ord=lam_ord,
-            boundary_guard=boundary_guard,
-            p1_weight=p1_weight,
-            p1_q_temp=p1_q_temp,
-        )
+        if unified_what_where:
+            pred_answers, _, c_ev_q_calib = compute_unified_what_answers(
+                v_norm=v_norm,
+                cra_logits=cra_logits,
+                questions=questions,
+                answer_choices=answer_choices,
+                clip_encoder=clip_encoder,
+                v_glob_mean=v_glob_mean,
+                s_idx=s_idx,
+                e_idx=e_idx,
+                c4_prior=c4_prior,
+                p_anc_by_idx=p_anc_by_idx,
+                dir_by_idx=dir_by_idx,
+                is_begin=is_begin,
+                is_end=is_end,
+                u_time=u_time,
+                use_continuous_time=use_continuous_time,
+                sigma=sigma,
+                sigma_u=sigma_u,
+                sigma_0=sigma_0,
+                lam_ord=lam_ord,
+                boundary_guard=boundary_guard,
+                use_bank56=(not bank_free),
+                p1_weight=p1_weight,
+                p2a_adaptive_beta=p2a_adaptive_beta,
+                p2a_q_med_c_ev=p2a_q_med_c_ev,
+                p2a_q_std_c_ev=p2a_q_std_c_ev,
+                p2a_max_beta=p2a_max_beta,
+            )
+        else:
+            pred_answers, _ = compute_p1_grounded_answers(
+                v_norm=v_norm,
+                cra_logits=cra_logits,
+                questions=questions,
+                answer_choices=answer_choices,
+                clip_encoder=clip_encoder,
+                v_glob_mean=v_glob_mean,
+                p_anc_by_idx=p_anc_by_idx,
+                dir_by_idx=dir_by_idx,
+                is_begin=is_begin,
+                is_end=is_end,
+                u_time=u_time,
+                use_continuous_time=use_continuous_time,
+                sigma=sigma,
+                sigma_u=sigma_u,
+                sigma_0=sigma_0,
+                lam_ord=lam_ord,
+                boundary_guard=boundary_guard,
+                p1_weight=p1_weight,
+                p1_q_temp=p1_q_temp,
+            )
     else:
         pred_answers = c_idx.copy()
 
-    # Dual-Space Fusion conditioned on pred_answers
+    # 2) Dual-Space Fusion conditioned on pred_answers (exact v3 ratio 1 : alpha_m2)
     qa_texts = [f"{questions[i]} {answer_choices[i][int(pred_answers[i])]}" for i in range(n)]
     qa_embs = clip_encoder.encode(qa_texts)
     clip_qa_field = np.einsum("ntd,nd->nt", v_norm, qa_embs)
@@ -723,13 +941,16 @@ def compute_dtc_v2_probabilities(
         dual = dual + float(alpha_m2) * zscore_rows(m2_field)
     dtc_field = zscore_rows(dual)
 
-    # G-CTCK + Priority #3a (WHERE): 3-relation continuous-time causal kernel
-    _apply_causal_kernel_inplace(
-        dtc_field,
-        p_anc_by_idx,
-        dir_by_idx,
-        is_begin,
-        is_end,
+    # 3) WHERE branch (EXACT SAME compute_span_posterior operator as WHAT)
+    post_w = compute_span_posterior(
+        raw_field=dtc_field,
+        s_idx=s_idx,
+        e_idx=e_idx,
+        c4_prior=c4_prior,
+        p_anc_by_idx=p_anc_by_idx,
+        dir_by_idx=dir_by_idx,
+        is_begin=is_begin,
+        is_end=is_end,
         u_time=u_time,
         use_continuous_time=use_continuous_time,
         sigma=sigma,
@@ -738,36 +959,19 @@ def compute_dtc_v2_probabilities(
         lam_ord=lam_ord,
         boundary_guard=boundary_guard,
         allow_simul=use_simul_where,
+        use_bank56=(not bank_free),
+        p2a_adaptive_beta=p2a_adaptive_beta,
+        p2a_med_c_ev=p2a_med_c_ev,
+        p2a_std_c_ev=p2a_std_c_ev,
+        p2a_max_beta=p2a_max_beta,
     )
-
-    # Bank-Free (default) or legacy Bank-56 evidence concentration & dynamic span probabilities
-    c_ev, z = compute_c_ev_from_field(dtc_field, use_bank56=(not bank_free))
-    if p2a_med_c_ev is None or p2a_std_c_ev is None:
-        med_c_ev = float(np.median(c_ev))
-        std_c_ev = float(np.std(c_ev))
-    else:
-        med_c_ev = float(p2a_med_c_ev)
-        std_c_ev = float(p2a_std_c_ev)
-
-    cs = np.concatenate([np.zeros((n, 1), dtype=np.float64), np.cumsum(z, axis=1)], axis=1)
-    t_g = (cs[:, e_idx] - cs[:, s_idx]) / np.sqrt(span_len)[None, :]
-
-    if p2a_adaptive_beta > 0.0:
-        beta = 1.0 + float(p2a_adaptive_beta) * np.maximum(0.0, c_ev - med_c_ev) / max(std_c_ev, 1e-6)
-        beta = np.clip(beta, 1.0, float(p2a_max_beta))
-        logits = beta[:, None] * t_g + c4_prior
-    else:
-        beta = np.ones(n, dtype=np.float64)
-        logits = t_g + c4_prior
-
-    mass = np.exp(logits - logits.max(axis=1, keepdims=True))
-    p_dtc = mass / np.maximum(mass.sum(axis=1, keepdims=True), 1e-12)
     return {
-        "probabilities": p_dtc,
+        "probabilities": post_w["probabilities"],
         "span_bounds": bounds,
         "answers": pred_answers,
-        "field": dtc_field,
-        "c_ev": c_ev,
-        "beta": beta,
-        "c_ev_calib": (med_c_ev, std_c_ev),
+        "field": post_w["field"],
+        "c_ev": post_w["c_ev"],
+        "beta": post_w["beta"],
+        "c_ev_calib": post_w["c_ev_calib"],
+        "c_ev_q_calib": c_ev_q_calib,
     }

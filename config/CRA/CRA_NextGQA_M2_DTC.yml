@@ -68,11 +68,15 @@ model:
         p1_weight: 1.0
         p1_q_temp: 0.5
         pmi_mean_path: null
+        # Unified WHAT-WHERE Span Posterior (0 extra hyperparameters; preserves exact v3 WHERE)
+        unified_what_where: true
         # Priority #2a: Evidence-Concentration Adaptive Beta
         # null => unsupervised BatchNorm-style calibration on Val, transferred read-only to Test
         p2a_adaptive_beta: 0.5
         p2a_med_c_ev: null
         p2a_std_c_ev: null
+        p2a_q_med_c_ev: null
+        p2a_q_std_c_ev: null
         p2a_max_beta: 2.5
     language_pooling_mode: masked
     require_question_only: true
